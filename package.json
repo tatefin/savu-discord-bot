@@ -1,15 +1,26 @@
 {
+  "name": "nimipaivat-sahkonhinta",
+  "version": "2026.12.2",
+  "description": "Suomenkielinen Discord-botti: nimipäivät, pörssisähkö, sää, kurssit, liikenne, uutiset ja paljon muuta — sekä web-hallintapaneeli.",
+  "main": "bot.js",
+  "private": true,
+  "license": "CC0-1.0",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node bot.js",
+    "panel": "npm --prefix panel start",
+    "install:all": "npm install && npm --prefix panel install",
+    "test": "node --test tests/"
+  },
   "dependencies": {
-    "@discordjs/builders": "^1.14.1",
-    "@discordjs/rest": "^2.6.1",
     "@evotm/gbxclient": "^1.5.0",
     "axios": "^1.15.0",
     "canvas": "^3.2.3",
     "cheerio": "^1.2.0",
     "discord.js": "^14.26.3",
     "dotenv": "^17.4.2",
-    "node-cron": "^4.6.0",
-    "puppeteer": "^24.42.0",
-    "puppeteer-core": "^24.42.0"
+    "node-cron": "^4.6.0"
   }
 }

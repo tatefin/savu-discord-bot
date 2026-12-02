@@ -1,8 +1,10 @@
 const fs = require("fs");
 const path = require("path");
 const { normalisoiLaskurit } = require("./laskurit.js");
+const { normalisoiAamuPerus, normalisoiAamuOsiot } = require("./aamuosiot.js");
 
 const CONFIG_PATH = path.join(__dirname, "config.json");
+const BOT_DIR = __dirname;
 
 // discord.js ActivityType-arvot: Playing=0, Listening=2, Watching=3, Competing=5.
 // Streaming (1) jätetty pois — vaatii kelvollisen twitch.tv/youtube.com-URL:n toimiakseen.
@@ -19,6 +21,8 @@ const OSAKE_AIKAVALIT = ["5d", "1mo", "3mo", "1y", "5y"];
 
 const AAMUTERVEHDYS_TAVAT = ["oletus", "mukautettu"];
 
+const POISTETUT_FEATURET = new Set(["wow", "cron.wow"]);
+
 
 const DEFAULT_FEATURES = {
   "nimipäivät": true,
@@ -33,6 +37,8 @@ const DEFAULT_FEATURES = {
   "liikenne.tie": true,
   "liikenne.juna": true,
   "liikenne.meri": true,
+  "hsl.hairiot": true,
+  "hsl.pysakki": true,
   "lampo.koti": true,
   "lampo.savu": true,
   "alko.halvinhinta": true,
@@ -47,7 +53,8 @@ const DEFAULT_FEATURES = {
   "th": true,
   "tm": true,
   "pp2": true,
-  "wow": true,
+  "leffat": true,
+  "savu": true,
   "lotto": true,
   "eurojaska": true,
   "uptime": true,
@@ -60,15 +67,14 @@ const DEFAULT_FEATURES = {
   "cron.eurojaska": true,
   "cron.tmUutiset": true,
   "cron.tmPaivitykset": true,
-  // WoW Forever -muistutukset: oletuksena pois, kytketään päälle palvelinkohtaisesti.
-  "cron.wow": false,
+  // Joulu- ja juhannuslaskurin muistutukset: oletuksena pois, kytketään päälle paneelista per palvelin.
   "cron.joulu": false,
   "cron.juhannus": false
 };
 
 // --- Palvelinkohtainen (per-guild) asetuslohko ---
 // Kaikki tämä on YKSILÖLLISTÄ jokaiselle Discord-palvelimelle jolla botti on käytössä:
-// kanavat, ajastukset, ominaisuuskytkimet, ilmoitukset ja laskurit.
+// kanavat, ajastukset, ominaisuuskytkimet, sallitut käyttäjät, ylläpitäjät.
 function defaultGuildConfig() {
   return {
     name: "",
@@ -87,13 +93,21 @@ function defaultGuildConfig() {
       pp2: "0 21 * * 5"
     },
     features: { ...DEFAULT_FEATURES },
+    // Tämän palvelimen omat ylläpitäjät hallintapaneeliin — superAdminDiscordIds (globaali,
+    // alempana) pääsee lisäksi käsiksi kaikkiin palvelimiin.
+    adminDiscordIds: [],
     settings: {
       osakeDefaultAikavali: "1mo",
       // "oletus" = nykyinen kiinteä sisältö (nimipäivät/liputuspäivä/syntymäpäivät/sähkö).
       // "mukautettu" = aamutervehdysMukautettu-teksti, jossa {nimipäivät}/{syntymäpäivät}/
       // {liputuspäivä}/{sähkö} korvataan lähetyshetkellä oikealla sisällöllä.
       aamutervehdysTapa: "oletus",
-      aamutervehdysMukautettu: ""
+      aamutervehdysMukautettu: "",
+      // Oletustilan kiinteät osat päälle/pois (ks. aamuosiot.js AAMU_PERUSOSAT).
+      aamuPerus: { nimipaivat: true, liputus: true, synttarit: true, sahko: true },
+      // Lisäosiot (molemmissa tiloissa): [{ id, toiminto, kentat }] — toiminto = aamuosiot.js:n
+      // AAMU_OSIOT-katalogin value; botti ajaa vastaavan komennon ja liittää vastauksen viestiin.
+      aamuOsiot: []
     },
     // Täysin erilliset, aina-mukautetut ilmoitukset omiin kanaviinsa — voi olla useita,
     // kukin omalla kellonajallaan/kanavallaan/tekstillään. "date" tyhjä = toistuu joka päivä
@@ -102,7 +116,22 @@ function defaultGuildConfig() {
     // Samat {nimipäivät}/{syntymäpäivät}/{liputuspäivä}/{sähkö}-merkinnät käytössä kuin
     // aamutervehdyksen mukautetussa sisällössä. Tyhjä teksti tai kanava puuttuu → ei lähetetä mitään.
     mukautetut: [],
-    // Botti päivittää nämä onnistuneen lähetyksen jälkeen (ei tarvitse muokata käsin).
+    // Paneelin "Lähetä nyt" -painike päivittää nämä aikaleimat; botti vertaa niitä
+    // viimeksi näkemäänsä arvoon ja laukaisee ajastuksen heti jos arvo on kasvanut.
+    // mukautettu on itemId -> aikaleima -kartta, koska mukautettuja ilmoituksia voi olla useita.
+    triggers: {
+      aamutervehdys: 0,
+      uutiskooste: 0,
+      pp2: 0,
+      lotto: 0,
+      eurojaska: 0,
+      tmUutiset: 0,
+      tmPaivitykset: 0,
+      mukautettu: {},
+      // Laskurin "Lähetä nyt": laskuriavain ("joulu", "juhannus", "muk:<id>") -> aikaleima.
+      laskuri: {}
+    },
+    // Botti päivittää nämä onnistuneen lähetyksen jälkeen — paneeli näyttää ne, ei muokattavissa siellä.
     lastSent: {
       aamutervehdys: 0,
       uutiskooste: 0,
@@ -123,14 +152,14 @@ function defaultGuildConfig() {
     // Jo käsitellyt trackmania.com-artikkelien ID:t (uusin ensin). Tyhjä = ensimmäinen havainto
     // vain kirjataan postaamatta, samaan tapaan kuin arvonnoissa.
     tmNahdyt: [],
-    // Laskurien (WoW Forever, joulu, juhannus, mukautetut) kanavat ja muistutusajat, ks. laskurit.js.
+    // Laskurien (joulu, juhannus, mukautetut) kanavat ja muistutusajat, ks. laskurit.js.
     // Kiinteiden laskurien päälle/pois on features["cron.<avain>"], mukautetuilla oma paalla-kenttä.
     laskurit: normalisoiLaskurit({})
   };
 }
 
 // Uniikki tunniste mukautetulle ilmoitukselle — pysyy samana koko sen elinkaaren ajan,
-// jotta lastSent-kartta osaa kohdistaa oikean rivin oikeaan ilmoitukseen.
+// jotta triggers/lastSent-kartat osaavat kohdistaa oikean rivin oikeaan ilmoitukseen.
 function uusiMukautettuId() {
   return `m_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -184,7 +213,7 @@ function normalisoiMukautetut(rawGuild) {
   })];
 }
 
-// Ennen usean mukautetun tuen lisäämistä lastSent.mukautettu oli
+// Ennen usean mukautetun tuen lisäämistä triggers.mukautettu/lastSent.mukautettu olivat
 // pelkkiä lukuja (aikaleimoja). Jos vanha luku löytyy ja migraatio tuotti "legacy"-alkion,
 // säilytetään aikaleima sille — muuten se katoaisi migraatiossa jäljettömiin.
 function normalisoiMukautettuAikaleimat(raw, mukautetut) {
@@ -200,10 +229,15 @@ function normalisoiMukautettuAikaleimat(raw, mukautetut) {
 // riippumatta siitä montako palvelinta se on liittynyt, Alko-välimuisti on jaettu
 // HTTP-optimointi joka koskee kaikkia palvelimia yhtä lailla, ja /lampo koti näyttää
 // botin omistajan OMAN oikean kotinsa lämpötilan (OmaSATO) — ei mitään joka liittyisi
-// tiettyyn Discord-palvelimeen.
+// tiettyyn Discord-palvelimeen, joten pääsylista ei saa olla minkään palvelimen
+// ylläpitäjien (siis myös tuntemattomien, palvelimen automaattisesti saaneiden
+// omistajien) muokattavissa, vaan ainoastaan pääylläpitäjien.
 function defaults() {
   return {
     guilds: {},
+    // Ensimmäisen käynnistyksen pääylläpitäjät .env:stä (pilkuilla eroteltu); config.json:iin
+    // tallennettu lista ohittaa tämän, ja sitä muokataan sen jälkeen paneelista.
+    superAdminDiscordIds: String(process.env.SUPER_ADMIN_IDS || "").split(",").map(s => s.trim()).filter(s => /^\d{5,25}$/.test(s)),
     lampoKotiAllowedUserIds: [],
     settings: {
       alkoCacheMinutes: 30,
@@ -243,10 +277,12 @@ function normalisoiGuildConfig(rawGuild) {
 
   return {
     name: typeof rawGuild.name === "string" ? rawGuild.name : base.name,
-    // WOW_CHANNEL_ID (1.11.2026 versio) siirtyy laskurit.wow:iin, ks. normalisoiLaskurit.
+    // WOW_CHANNEL_ID (1.11.2026 versio) siirtyy mukautetuksi WoW-laskuriksi, ks. normalisoiLaskurit.
     channels: Object.fromEntries(Object.entries({ ...base.channels, ...rawGuild.channels }).filter(([k]) => k !== "WOW_CHANNEL_ID")),
     cron: { ...base.cron, ...rawGuild.cron },
-    features: { ...base.features, ...rawGuild.features },
+    // "wow"/"cron.wow" poistettu 18.11.2026: /wow-komento on poistettu ja WoW-laskuri on nyt mukautettu laskuri.
+    features: Object.fromEntries(Object.entries({ ...base.features, ...rawGuild.features }).filter(([k]) => !POISTETUT_FEATURET.has(k))),
+    adminDiscordIds: Array.isArray(rawGuild.adminDiscordIds) ? rawGuild.adminDiscordIds : [],
     settings: {
       osakeDefaultAikavali: OSAKE_AIKAVALIT.includes(rawGuild.settings?.osakeDefaultAikavali)
         ? rawGuild.settings.osakeDefaultAikavali
@@ -256,9 +292,17 @@ function normalisoiGuildConfig(rawGuild) {
         : base.settings.aamutervehdysTapa,
       aamutervehdysMukautettu: typeof rawGuild.settings?.aamutervehdysMukautettu === "string"
         ? rawGuild.settings.aamutervehdysMukautettu.slice(0, 3000)
-        : base.settings.aamutervehdysMukautettu
+        : base.settings.aamutervehdysMukautettu,
+      aamuPerus: normalisoiAamuPerus(rawGuild.settings?.aamuPerus),
+      aamuOsiot: normalisoiAamuOsiot(rawGuild.settings?.aamuOsiot)
     },
     mukautetut,
+    triggers: {
+      ...base.triggers,
+      ...rawGuild.triggers,
+      mukautettu: normalisoiMukautettuAikaleimat(rawGuild.triggers?.mukautettu, mukautetut),
+      laskuri: Object.fromEntries(Object.entries(rawGuild.triggers?.laskuri || {}).filter(([, v]) => typeof v === "number"))
+    },
     lastSent: {
       ...base.lastSent,
       ...rawGuild.lastSent,
@@ -290,12 +334,14 @@ function migroiVanhaMuoto(raw) {
     cron: raw.cron,
     features: raw.features,
     settings: raw.settings,
+    triggers: raw.triggers,
     lastSent: raw.lastSent
   });
   legacyGuild.name = "(tunnistetaan uudelleenkäynnistyksessä)";
 
   return {
     guilds: { __legacy__: legacyGuild },
+    superAdminDiscordIds: Array.isArray(raw.adminDiscordIds) ? raw.adminDiscordIds : perus.superAdminDiscordIds,
     lampoKotiAllowedUserIds: Array.isArray(raw.lampoKotiAllowedUserIds) ? raw.lampoKotiAllowedUserIds : perus.lampoKotiAllowedUserIds,
     settings: {
       alkoCacheMinutes: raw.settings?.alkoCacheMinutes ?? perus.settings.alkoCacheMinutes,
@@ -339,6 +385,7 @@ function loadConfig() {
 
     const cfg = {
       guilds,
+      superAdminDiscordIds: Array.isArray(raw.superAdminDiscordIds) ? raw.superAdminDiscordIds : base.superAdminDiscordIds,
       lampoKotiAllowedUserIds,
       settings: {
         alkoCacheMinutes: raw.settings?.alkoCacheMinutes ?? base.settings.alkoCacheMinutes,
@@ -379,18 +426,29 @@ function saveGuildConfig(guildId, guildConfig) {
 }
 
 // Kutsutaan botista kun se liittyy (tai käynnistyy jo liittyneenä) palvelimelle —
-// varmistaa että config.guilds sisältää rivin, jota voi sitten muokata config.json:ssa.
-function ensureGuildExists(guildId, name) {
+// varmistaa että config.guilds sisältää rivin, jotta paneeli näkee palvelimen heti.
+// ownerId (Discordin oma, luotettava guild.ownerId) rekisteröidään automaattisesti
+// palvelimen ylläpitäjäksi paneeliin jos palvelimella ei vielä ole yhtään — näin
+// kuka tahansa voi kutsua botin omalle palvelimelleen ja päästä heti hallitsemaan
+// omia asetuksiaan ilman että pääylläpitäjän tarvitsee myöntää oikeuksia erikseen.
+function ensureGuildExists(guildId, name, ownerId) {
   const cfg = loadConfig();
   let muuttui = false;
 
   if (!cfg.guilds[guildId]) {
     cfg.guilds[guildId] = defaultGuildConfig();
     cfg.guilds[guildId].name = name || "";
+    if (ownerId) cfg.guilds[guildId].adminDiscordIds = [ownerId];
     muuttui = true;
-  } else if (name && cfg.guilds[guildId].name !== name) {
-    cfg.guilds[guildId].name = name;
-    muuttui = true;
+  } else {
+    if (name && cfg.guilds[guildId].name !== name) {
+      cfg.guilds[guildId].name = name;
+      muuttui = true;
+    }
+    if (ownerId && cfg.guilds[guildId].adminDiscordIds.length === 0) {
+      cfg.guilds[guildId].adminDiscordIds = [ownerId];
+      muuttui = true;
+    }
   }
 
   if (muuttui) saveConfig(cfg);
@@ -408,7 +466,12 @@ function isFeatureEnabled(guildId, key) {
 
 module.exports = {
   CONFIG_PATH,
+  BOT_DIR,
+  DEFAULT_FEATURES,
   ACTIVITY_TYPES,
+  OSAKE_AIKAVALIT,
+  AAMUTERVEHDYS_TAVAT,
+  defaultGuildConfig,
   loadConfig,
   saveConfig,
   loadGuildConfig,

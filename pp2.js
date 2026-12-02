@@ -2,8 +2,10 @@ const axios = require("axios");
 const cheerio = require("cheerio");
 
 const PP2_HOSTLIST_URL = "http://propilkki.ddns.net/propilkki2/P2_hostlist/P2_hostlist.php";
-const PP2_PALVELIN_NIMI = "Suljettu osasto";
+// Hostlistalta seurattavan palvelimen nimi (ylikirjoitettavissa .env:llä).
+const PP2_PALVELIN_NIMI = process.env.PP2_PALVELIN_NIMI || "Suljettu osasto";
 
+// Jaettu botin ja hallintapaneelin kesken — molemmat require:aavat tätä.
 async function haePP2Palvelin() {
   try {
     // Sivu on ISO-8859-1-koodattu — haetaan raakana ja dekoodataan itse, ettei ä/ö/å mene rikki.
